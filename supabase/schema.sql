@@ -94,6 +94,8 @@ create table if not exists tktr.payroll(
   op_id uuid, created_by uuid, created_at timestamptz not null default now(), unique(office_id,op_id));
 create unique index if not exists payroll_once on tktr.payroll(employee_id,month) where not void;
 alter table tktr.entries add column if not exists payroll_id uuid references tktr.payroll;
+alter table tktr.entries add column if not exists method text;
+alter table tktr.entries add column if not exists person text;
 create table if not exists tktr.rates(
   id bigint generated always as identity primary key, office_id uuid not null references tktr.offices, cur text not null,
   rate numeric(14,6) not null check(rate>0), by_name text, at timestamptz not null default now());
@@ -446,7 +448,7 @@ declare q text:=like_q(p); r jsonb; n bigint; lim int:=least(greatest(num(p,'lim
   with f as(select e.* from entries e join accounts c on c.id=e.credit_id join accounts d on d.id=e.debit_id where e.office_id=oid()
     and (p->>'kind' is null or e.kind=p->>'kind') and (p->>'unreviewed' is null or (not e.reviewed and not e.void)) and (p->>'novoid' is null or not e.void)
     and (day(p,'from') is null or e.date>=day(p,'from')) and (day(p,'to') is null or e.date<=day(p,'to')) and (id(p,'account') is null or id(p,'account') in(e.credit_id,e.debit_id))
-    and (q='%%' or e.statement ilike q or replace(e.doc_no,'-','') ilike replace(q,'-','') or e.no::text=norm(p->>'q') or c.name ilike q or d.name ilike q)),
+    and (q='%%' or e.statement ilike q or replace(e.doc_no,'-','') ilike replace(q,'-','') or e.person ilike q or e.no::text=norm(p->>'q') or c.name ilike q or d.name ilike q)),
   pg as(select * from f order by date desc,no desc limit lim offset greatest(num(p,'offset')::int,0))
   select coalesce((select jsonb_agg(ent_json(pg::entries) order by pg.date desc,pg.no desc) from pg),'[]'),(select count(*) from f) into r,n;
   return jsonb_build_object('rows',r,'total',n); end $$;
@@ -465,8 +467,10 @@ declare e entries; k text:=p->>'kind'; c uuid; d uuid; ca numeric; da numeric; c
   else perform acc(c,'{customer,supplier,cash,bank,expense,system}'),acc(d,'{customer,supplier,cash,bank,expense,system}'); end if;
   if c=d then raise exception 'الحساب الدائن والمدين نفس الحساب'; end if;
   ca:=round(num(p,'credit'),3); da:=case when cc=dc then ca else round(num(p,'debit'),3) end; if ca<=0 or da<=0 then raise exception 'اكتب المبلغ'; end if;
-  insert into entries(office_id,no,date,kind,doc_no,statement,credit_id,debit_id,credit,credit_cur,debit,debit_cur,op_id,created_by)
-  values(oid(),next_no('entry'),chk_date(day(p,'date')),k,left(norm(p->>'doc_no'),60),left(p->>'statement',300),c,d,ca,cc,da,dc,id(p,'op_id'),auth.uid()) returning * into e;
+  if coalesce(p->>'method','') not in('','cash','cheque','transfer','card') then raise exception 'طريقة الدفع غير صحيحة'; end if;
+  if p->>'method'='cheque' and coalesce(norm(p->>'doc_no'),'')='' then raise exception 'اكتب رقم الصك'; end if;
+  insert into entries(office_id,no,date,kind,doc_no,statement,credit_id,debit_id,credit,credit_cur,debit,debit_cur,op_id,created_by,method,person)
+  values(oid(),next_no('entry'),chk_date(day(p,'date')),k,left(norm(p->>'doc_no'),60),left(p->>'statement',300),c,d,ca,cc,da,dc,id(p,'op_id'),auth.uid(),nullif(p->>'method',''),nullif(left(trim(p->>'person'),120),'')) returning * into e;
   return ent_json(e); end $$;
 create or replace function tktr.f_void_entry(p jsonb) returns jsonb language plpgsql security definer set search_path=tktr,pg_temp as $$
 declare e entries; w text:=btrim(coalesce(p->>'reason','')); r refunds; begin
